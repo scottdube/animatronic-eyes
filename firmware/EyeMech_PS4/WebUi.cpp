@@ -2,6 +2,7 @@
 #include "EyeSettings.h"
 #include "Scenes.h"
 #include "Rail.h"
+#include "EventLog.h"
 #include "secrets.h"
 #include <Update.h>
 #include <WebServer.h>
@@ -70,15 +71,18 @@ details.help p{margin:6px 0 0}
 .bar{position:sticky;bottom:0;background:var(--bg);border-top:1px solid var(--line);padding:10px 0 12px;margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 #sv{flex:1 1 100%;font-size:.95em}.bar.dirty #sv{color:var(--warn);font-weight:700}
 .bar button{flex:1}
+#lg{width:100%;border-collapse:collapse;font-size:.9em;margin-top:8px}#lg td{padding:4px 6px;border-top:1px solid var(--line);vertical-align:top}
+#lg td:first-child{white-space:nowrap;color:var(--mut)}#lg tr.bad td:last-child{color:var(--warn)}
 </style></head><body>
 <header><h1>👁 EyeMech</h1><span class="mut" id="bi"></span></header>
-<nav><a href="#now">▶ Now</a><a href="#eyes">◉ Eyes &amp; lids</a><a href="#shows">∿ Shows</a><a href="#idle">≈ Alive idle</a><a href="#ctl">✕ Controller</a><a href="#radar">◉ Radar</a><a href="#cal">🔧 Calibration</a></nav>
+<nav><a href="#now">▶ Now</a><a href="#eyes">◉ Eyes &amp; lids</a><a href="#shows">∿ Shows</a><a href="#idle">≈ Alive idle</a><a href="#ctl">✕ Controller</a><a href="#radar">◉ Radar</a><a href="#cal">🔧 Calibration</a><a href="#log">📜 Log</a></nav>
 
 <section class="card" id="now">
 <h2>▶ Now</h2>
 <div id="mode">…</div>
 <div id="st">…</div>
 <div id="pw" class="mut">…</div>
+<div id="wf" class="mut">…</div>
 <div class="sc"><button data-c="show">∿ Show</button><button data-c="extended">∿∿ Extended</button><button data-c="play">▶ Play</button><button data-c="record">⏺ Record</button>
 <button data-c="stop">■ Stop</button><button data-c="sleep">☾ Sleep</button><button data-c="wake">☀ Wake</button>
 <button data-c="service">🔧 Service</button></div>
@@ -209,6 +213,13 @@ circle around the edge of his travel.</p></details>
 </div>
 </div>
 </section>
+<section class="card" id="log">
+<h2>📜 Log <span class="tag">kept through power-off</span></h2>
+<div class="mut">Restarts, Wi-Fi up and down, Wi-Fi retries, firmware updates. Newest first, last 32 kept. Repeats in one
+outage share a line (×n). Times marked ~ are worked out from uptime because the eyes hadn't got the clock yet.
+<button id="lgr" style="flex:none;padding:2px 8px;font-size:.85em">↻ Refresh</button></div>
+<table id="lg"></table>
+</section>
 <p class="mut">Changes move the eyes immediately. <b>Save</b> keeps them after power-off. <a href="/update">Firmware update</a></p>
 <div class="bar" id="bar"><span id="sv">…</span><button class="pri" id="save">Save</button><button id="revert">Revert</button><button id="defaults">Defaults</button></div>
 <script>
@@ -217,6 +228,27 @@ const K=['parkY','parkX','xCenter','yCenter','upMax','lidWide','lidNormal','lidS
 const M={live:'● Live: controller driving',idle:'∿ Show (alive idle)',play:'▶ Playing the recording',record:'⏺ RECORDING',sleep:'☾ Asleep (lids closed)',rest:'○ Resting',service:'🔧 SERVICE: holding still, shows and controller off (🔧 again to end)',test:'♪ Noise test'};let dirty=false,busy=false,pend=null;
 const $=id=>document.getElementById(id);
 const fm=t=>t<90?t+' s':Math.round(t/60)+' min';
+const dur=t=>t<60?t+' s':t<3600?Math.floor(t/60)+' min':t<86400?Math.floor(t/3600)+' h '+Math.floor(t%3600/60)+' min':Math.floor(t/86400)+' d '+Math.floor(t%86400/3600)+' h';
+// wifi_err_reason_t (esp_wifi_types_generic.h, core 3.3.7) and esp_reset_reason_t, in words
+const WR={1:'unspecified',2:'authentication expired',3:'the AP dropped us',4:'idle too long',5:'AP full',6:'not authenticated',
+ 7:'not associated',8:'disconnected',15:'handshake timed out (password?)',23:'802.1X failed',34:'missing acks',39:'timeout',
+ 200:'AP stopped answering (beacon timeout)',201:'no AP found',202:'the AP refused it (auth failed)',203:'association failed',
+ 204:'handshake timed out',205:'connection failed',206:'AP reset',207:'roaming',210:'no AP with matching security',
+ 211:'no AP at the security threshold',212:'no AP strong enough'};
+const wr=c=>(WR[c]||'reason')+' ('+c+')';
+const RR=['unknown','power on','reset pin','software (update or restart)','CRASH','watchdog (interrupt)','watchdog (task)','watchdog',
+ 'deep sleep','BROWNOUT','SDIO','USB','JTAG','eFuse','power glitch','CPU lockup'];
+let lgKey='';
+async function loadLog(){try{const L=await j('/log');
+ const when=e=>{const t=e.epoch?new Date(e.epoch*1000):e.boot==L.boot?new Date(Date.now()-(L.upS-e.upS)*1000):null;
+  return t?t.toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})+(e.epoch?'':' ~'):'boot '+e.boot+', '+dur(e.upS)+' in'};
+ const what=e=>e.t==1?'⏻ Restart #'+e.boot+': '+(RR[e.code]||e.code):e.t==2?'📶 Wi-Fi up, '+e.code+' dBm, channel '+e.extra+', AP …'+e.bssid.slice(-5):
+  e.t==3?'⚠ Wi-Fi down: '+wr(e.code):e.t==4?'↻ Wi-Fi retry':e.t==5?'⬆ Firmware update, restarting':'? '+e.t;
+ const bad=e=>e.t==3||e.t==4||(e.t==1&&[4,5,6,7,9,14,15].includes(e.code));
+ $('lg').innerHTML=L.events.map(e=>'<tr'+(bad(e)?' class="bad"':'')+'><td>'+when(e)+'</td><td>'+what(e)+
+  (e.n>1?' ×'+e.n+', the last '+dur(e.lastS-e.upS)+' later':'')+'</td></tr>').join('')||'<tr><td>empty</td></tr>'}
+ catch(x){$('lg').innerHTML='<tr><td>⚠ could not read the log</td></tr>'}}
+$('lgr').onclick=loadLog;
 // Trims: one set of four sliders edits the selected preset's (prefix c/s/n/w)
 const T=['LTop','LBot','RTop','RBot'],P={lidClosed:['c','▬ Closed'],lidSquint:['s','◒ Squint'],lidNormal:['n','● Normal'],lidWide:['w','▲ Wide']};
 let V={},tp='n';
@@ -257,6 +289,10 @@ async function poll(){try{const s=await j('/status');
   (low?'⚠':'✓')+' ⚡ 5 V rail '+v(s.rail)+' · min '+v(s.railMin)+' · max '+v(s.railMax)+' · sags over 0.4 V: '+s.railDips+
   ' · last restart: '+(s.reset=='brownout'?'<b>⚠ BROWNOUT</b>':s.reset)+' <button id="rr" style="flex:none;padding:2px 8px;font-size:.85em">reset min</button>';
  const rr=$('rr');if(rr)rr.onclick=async()=>{await fetch('/railreset',{method:'POST'});poll()};
+ if(s.rssi!==undefined){$('wf').textContent=s.wifiUpS||s.rssi?'📶 Wi-Fi '+s.rssi+' dBm · channel '+s.ch+' · AP …'+s.bssid.slice(-5)+
+  ' · connected '+dur(s.wifiUpS)+' · drops since restart '+s.wifiDrops+' · retries '+s.wifiKicks+
+  (s.wifiReason?' · last drop: '+wr(s.wifiReason)+', '+dur(s.wifiReasonAgoS)+' ago':''):'';
+  const k=s.wifiDrops+'/'+s.wifiKicks;if(k!=lgKey){lgKey=k;loadLog()}}
  $('bi').textContent='build '+s.build+' · '+s.slot+' · '+s.ip+' · heap '+s.heap}catch(e){$('st').textContent='⚠ lost contact with the eyes'}}
 j('/values').then(show).then(poll);setInterval(poll,2000);
 </script></body></html>)HTML";
@@ -278,6 +314,10 @@ void webBegin() {
   server.on("/", HTTP_GET, [] {
     if (!authorized()) return;
     server.send_P(200, "text/html", PAGE);
+  });
+  server.on("/log", HTTP_GET, [] {  // flash event log: boots, Wi-Fi up/down/retries, OTA
+    if (!authorized()) return;
+    sendJson(evJson());
   });
   server.on("/values", HTTP_GET, [] {
     if (!authorized()) return;
@@ -382,7 +422,11 @@ void webBegin() {
         server.send(ok ? 200 : 500, "text/plain",
                     ok ? "Update OK, restarting.\n" : "Update FAILED, old firmware kept.\n");
         delay(300);
-        if (ok) ESP.restart();
+        if (ok) {
+          evLog(EV_OTA, 0);
+          evSaveNow();
+          ESP.restart();
+        }
       },
       [] {
         // The upload handler can't send a challenge mid-stream, so an unauthorized

@@ -23,6 +23,7 @@
 #include <esp_idf_version.h>
 #include <esp_ota_ops.h>
 #include <WiFi.h>
+#include "EventLog.h"
 #include "secrets.h"   // WIFI_SSID / WIFI_PASS, git-ignored; see secrets.h.template
 #include "EyeSettings.h"
 #include "WebUi.h"
@@ -231,6 +232,7 @@ void onWifiEvent(arduino_event_id_t event, arduino_event_info_t info) {
   if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
     wifiUp = true;
     wifiUpAt = millis();
+    evLog(EV_UP, WiFi.RSSI(), WiFi.channel(), WiFi.BSSID());
     Serial.printf("WiFi: up %s rssi %d ch %d\n", WiFi.localIP().toString().c_str(), WiFi.RSSI(), WiFi.channel());
   } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
     if (wifiUp) {
@@ -240,6 +242,7 @@ void onWifiEvent(arduino_event_id_t event, arduino_event_info_t info) {
     wifiUp = false;
     wifiLastReason = info.wifi_sta_disconnected.reason;
     wifiLastReasonAt = millis();
+    evLog(EV_DOWN, info.wifi_sta_disconnected.reason);
     Serial.printf("WiFi: down, reason %u\n", info.wifi_sta_disconnected.reason);
   }
 }
@@ -324,6 +327,7 @@ void wifiRetry() {
   if (now - wifiDownSince < WIFI_RETRY_MS || now - lastWifiKick < WIFI_RETRY_MS) return;
   lastWifiKick = now;
   wifiKicks++;
+  evLog(EV_RETRY, 0);
   Serial.printf("WiFi: down %lu s, retry %lu (last reason %u)\n", (now - wifiDownSince) / 1000,
                 (unsigned long)wifiKicks, wifiLastReason);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
@@ -376,6 +380,7 @@ void setup() {
   Serial.begin(115200);
   Serial.println("EyeMech PS4");
   Serial.printf("Last restart: %s\n", resetReasonName());
+  evBegin();  // logs this boot and its reset reason to flash
   adoptBaseMac();  // before railBegin/PS4/WiFi: nothing may have read the MAC yet
   railBegin();
 
@@ -403,6 +408,7 @@ void setup() {
 
   WiFi.onEvent(onWifiEvent);  // once; wifiStart() can run again from the 'w' toggle
   wifiStart();
+  configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");  // UTC, for the event log's times only
   webBegin();
 
   Wire.begin(I2C_SDA, I2C_SCL);  // once: pcaCheck() re-runs pcaSetup() on the live bus
@@ -485,6 +491,7 @@ void loop() {
     wifiWanted ? wifiStart() : wifiStop();
   }
   wifiRetry();
+  evHandle();
   if (millis() - lastPcaCheck >= 1000) {
     lastPcaCheck = millis();
     pcaCheck();
