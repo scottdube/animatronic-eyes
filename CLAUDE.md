@@ -1253,8 +1253,8 @@ and `reset` read brownout. Unplug USB, run on the main supply.
 handler keeps the last disconnect reason; the connect scans every channel and sorts by signal. New /status keys: `rssi`,
 `bssid`, `ch`, `wifiUpS`, `wifiDrops`, `wifiKicks` (our retries), `wifiReason` (wifi_err_reason_t, 0 = none since boot),
 `wifiReasonAgoS` (-1 = none). Rejected: a timed `ESP.restart()` while down, which drops the controller and the show.
-**The running build reads `1108617-dirty`:** that is this commit's hash before the history was squashed for publishing
-(the network specifics are kept privately); "-dirty" is only the unrelated STEP file. The next flash shows a real hash.
+(Until the log build below, the eyes reported `1108617-dirty`: this commit's hash before the history was squashed for
+publishing, the network specifics being kept privately. "-dirty" is only the unrelated STEP file.)
 
 **Measured after the flash:** joined the near AP at −33 dBm in ~10 s; 1 of 20 pings lost, avg 114 ms.
 **Retry tested:** the eyes blocked in the network controller for 150 s, then unblocked. Back 54 s after the unblock,
@@ -1262,3 +1262,16 @@ same boot (`wifiDrops` 1), `wifiKicks` 4 (one a minute while down), `wifiReason`
 still blocked. The core gives up on AUTH_FAIL, so the next minute's retry is what brought it back; the old firmware
 would have stayed off until a power cycle. Ping after: 20 of 20, avg 90 ms.
 **When the eyes next drop:** read `wifiReason`, `wifiDrops` and `wifiKicks` in /status before power-cycling.
+
+**Event log (04afea6, OTA 2026-12-07 20:49 EST):** Scott asked for a log he can read from the page. `EventLog.cpp` keeps 32
+events in NVS (namespace `evlog`, ~900 B blob): restarts with `esp_reset_reason()`, Wi-Fi up (RSSI, channel, BSSID),
+Wi-Fi down (reason), our retries, OTA. Repeats of a down reason and the retries within one outage collapse into one entry
+with a count and the time of the last one. Saves: a new entry within 5 s, a count bump within 60 s (flash wear), and at
+once before an OTA restart; an entry less than 5 s old is lost to a power cut. `GET /log` = JSON; the page has a 📜 Log
+card (reasons and reset causes in words, problems in orange) and a 📶 Wi-Fi line under Now. Times come from SNTP
+(`pool.ntp.org`, `time.cloudflare.com`), **which the IoT network lets through** (first boot stamped 20:49:58 EST);
+entries logged before the clock arrives are back-dated from uptime. Not logged: controller connects (frequent in play,
+would push Wi-Fi history out of 32 slots). **Measured after the flash:** back in 5 s, near AP at −34 dBm; page renders,
+no console errors; **heap 34.4 KB, down from 38.2 KB** (SNTP + the new route; the 32-entry table is static). The OTA that
+brought it in went through at 38 KB; whether a later OTA at 34 KB with the controller connected is safe is untested
+(the 2026-09-28 OTA crashes were with Bluetooth up). The log starts at restart #1 with this build.
