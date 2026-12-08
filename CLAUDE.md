@@ -1227,3 +1227,38 @@ Not yet used for a measurement. Suggested runs (phone dB/spectrum app, fixed dis
 on vs off (same = servo noise); H (holding buzz); A with a towel under the base (soundboard); a hand on an eye during A (rattle).
 **This OTA reported `curl: (56) Connection reset by peer` and still took** (build read back f7b1bfa, app0) — so (56) does
 not always mean failed: read `build` in /status.
+
+## 2026-12-07: dropped off Wi-Fi; fixed in firmware (a9b7600)
+
+**Symptom:** the show and the PS4 controller kept working, but .211 answered no ping or HTTP and HA voice said
+"The eyes aren't answering." A power cycle brought it back. HA's `rest_command` has a 5 s timeout with
+`continue_on_error`, so a slow answer reads as "not answering" and HA logs nothing.
+
+**Cause in the firmware:** core 3.3.7's `STA.cpp` auto-reconnects only for reasons in `_is_staReconnectableReason()`.
+Anything else (e.g. 4 inactivity, 8 ASSOC_LEAVE, 202 AUTH_FAIL, the 2xx no-AP codes) ends the retries for good, and the
+sketch never called `WiFi.begin()` again. That day an AP restart dropped the eyes and they never came back; pinning the
+eyes to one AP in the network controller reproduced it on demand (and was removed: ruled out as a fix).
+
+**Weak link:** the default fast scan joined the first AP it heard, a far one at −68 to −82 dBm, with a nearer AP 2 m
+away. On the far AP: 30–60% ping loss, requests up to 10 s. That AP turned out to be unwell itself (its other clients
+lossy at strong signal, cleared by restarting it), so where the eyes sit was not the cause.
+
+**Ruled out:** the PS4 controller / Bluetooth as the main cause (as bad with it off); buck and servo noise (as bad on
+USB-C with the buck unpowered); a firmware change (unchanged since f7b1bfa, 2026-10-14).
+
+**Never run the eyes on USB-C alone:** the carrier ties D1 5 V to PCA V+, so USB-C powers all six servos. A lid stalled
+and `reset` read brownout. Unplug USB, run on the main supply.
+
+**Fix (a9b7600, OTA 2026-12-07):** `wifiRetry()` runs `WiFi.begin()` again after 60 s down, at most once a minute; an event
+handler keeps the last disconnect reason; the connect scans every channel and sorts by signal. New /status keys: `rssi`,
+`bssid`, `ch`, `wifiUpS`, `wifiDrops`, `wifiKicks` (our retries), `wifiReason` (wifi_err_reason_t, 0 = none since boot),
+`wifiReasonAgoS` (-1 = none). Rejected: a timed `ESP.restart()` while down, which drops the controller and the show.
+**The running build reads `1108617-dirty`:** that is this commit's hash before the history was squashed for publishing
+(the network specifics are kept privately); "-dirty" is only the unrelated STEP file. The next flash shows a real hash.
+
+**Measured after the flash:** joined the near AP at −33 dBm in ~10 s; 1 of 20 pings lost, avg 114 ms.
+**Retry tested:** the eyes blocked in the network controller for 150 s, then unblocked. Back 54 s after the unblock,
+same boot (`wifiDrops` 1), `wifiKicks` 4 (one a minute while down), `wifiReason` 202 AUTH_FAIL from the last retry while
+still blocked. The core gives up on AUTH_FAIL, so the next minute's retry is what brought it back; the old firmware
+would have stayed off until a power cycle. Ping after: 20 of 20, avg 90 ms.
+**When the eyes next drop:** read `wifiReason`, `wifiDrops` and `wifiKicks` in /status before power-cycling.
