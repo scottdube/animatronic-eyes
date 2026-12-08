@@ -212,6 +212,38 @@ uint32_t loopCount = 0;
 unsigned long lastStat = 0;
 bool wifiWanted = true;
 
+// Wi-Fi self-retry (2026-12-07). Core 3.3.7 gives up reconnecting for good on some
+// disconnect reasons (inactivity, ASSOC_LEAVE, a failed first retry...), and nothing here
+// called WiFi.begin() again, so the eyes stayed off the network until a power cycle while
+// the show and the controller kept working. Now: after WIFI_RETRY_MS down, begin again,
+// and keep the last disconnect reason so /status can say why it dropped.
+const unsigned long WIFI_RETRY_MS = 60000;
+volatile bool wifiUp = false;
+volatile unsigned long wifiDownSince = 0;  // millis() when the link went down (or Wi-Fi started)
+volatile unsigned long wifiUpAt = 0;       // millis() of the last GOT_IP
+volatile uint8_t wifiLastReason = 0;       // wifi_err_reason_t of the last disconnect, 0 = none yet
+volatile unsigned long wifiLastReasonAt = 0;  // millis() of that disconnect
+volatile uint32_t wifiDrops = 0;           // connected -> disconnected, since boot
+uint32_t wifiKicks = 0;                    // WiFi.begin() retries made by us, since boot
+unsigned long lastWifiKick = 0;
+
+void onWifiEvent(arduino_event_id_t event, arduino_event_info_t info) {
+  if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+    wifiUp = true;
+    wifiUpAt = millis();
+    Serial.printf("WiFi: up %s rssi %d ch %d\n", WiFi.localIP().toString().c_str(), WiFi.RSSI(), WiFi.channel());
+  } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    if (wifiUp) {
+      wifiDrops++;
+      wifiDownSince = millis();
+    }
+    wifiUp = false;
+    wifiLastReason = info.wifi_sta_disconnected.reason;
+    wifiLastReasonAt = millis();
+    Serial.printf("WiFi: down, reason %u\n", info.wifi_sta_disconnected.reason);
+  }
+}
+
 // Controller battery from its status byte, kept after a disconnect so a drop can be read
 // against the level it last reported. DS4 scale: 0..10 on battery, up to 11 (full) charging.
 volatile int8_t battLast = -1;
@@ -248,18 +280,24 @@ void applyLiveSetting(const String &key) {
 }
 
 String eyeStatusJson() {
-  char buf[640];
+  char buf[900];
   const esp_partition_t *run = esp_ota_get_running_partition();  // which OTA slot booted
   snprintf(buf, sizeof buf,
            "{\"conn\":%s,\"ip\":\"%s\",\"heap\":%lu,\"build\":\"%s\",\"slot\":\"%s\",\"lid\":%d,"
            "\"mode\":\"%s\",\"nextShow\":%d,\"showLeft\":%d,\"present\":%s,\"recMs\":%lu,\"x\":%d,\"y\":%d,\"pca\":%s,\"pcaPrescale\":%u,\"pcaResets\":%lu,"
-           "\"rail\":%d,\"railMin\":%d,\"railMax\":%d,\"railDips\":%lu,\"reset\":\"%s\",\"batt\":%d,\"charging\":%s,\"test\":\"%s\"}",
+           "\"rail\":%d,\"railMin\":%d,\"railMax\":%d,\"railDips\":%lu,\"reset\":\"%s\",\"batt\":%d,\"charging\":%s,\"test\":\"%s\","
+           "\"rssi\":%d,\"bssid\":\"%s\",\"ch\":%d,\"wifiUpS\":%lu,\"wifiDrops\":%lu,\"wifiKicks\":%lu,"
+           "\"wifiReason\":%u,\"wifiReasonAgoS\":%ld}",
            PS4.isConnected() ? "true" : "false", WiFi.localIP().toString().c_str(),
            (unsigned long)ESP.getFreeHeap(), BUILD_ID_STR, run ? run->label : "?", lidPct(lidIdx),
            sceneModeName(), sceneNextShowSecs(), sceneShowLeftSecs(), scenePresent() ? "true" : "false", (unsigned long)recordingMs(), xval, yval,
            pcaOk ? "true" : "false", pcaPrescale, (unsigned long)pcaResets,
            railNowMv(), railMinMv(), railMaxMv(), (unsigned long)railDips(), resetReasonName(),
-           battLast, battCharging ? "true" : "false", sceneTestLabel().c_str());
+           battLast, battCharging ? "true" : "false", sceneTestLabel().c_str(),
+           WiFi.RSSI(), WiFi.BSSIDstr().c_str(), WiFi.channel(),
+           wifiUp ? (unsigned long)((millis() - wifiUpAt) / 1000) : 0UL,
+           (unsigned long)wifiDrops, (unsigned long)wifiKicks, wifiLastReason,
+           wifiLastReason ? (long)((millis() - wifiLastReasonAt) / 1000) : -1L);
   return buf;
 }
 
@@ -267,8 +305,28 @@ void wifiStart() {
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOSTNAME);
   WiFi.setAutoReconnect(true);
+  // Scan every channel and join the strongest AP for the SSID. The default fast scan takes
+  // the first AP it hears, which is how the eyes sat on a far AP at -82 dBm with a nearer
+  // AP 2 m away (2026-12-07). Read at begin(), so it must come before it.
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  wifiUp = false;
+  wifiDownSince = millis();
+  lastWifiKick = millis();
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   Serial.println("WiFi: connecting");
+}
+
+// Called from loop(): down for a minute and no retry in the last minute -> begin again.
+void wifiRetry() {
+  if (!wifiWanted || WiFi.status() == WL_CONNECTED) return;
+  unsigned long now = millis();
+  if (now - wifiDownSince < WIFI_RETRY_MS || now - lastWifiKick < WIFI_RETRY_MS) return;
+  lastWifiKick = now;
+  wifiKicks++;
+  Serial.printf("WiFi: down %lu s, retry %lu (last reason %u)\n", (now - wifiDownSince) / 1000,
+                (unsigned long)wifiKicks, wifiLastReason);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
 }
 
 void wifiStop() {
@@ -343,6 +401,7 @@ void setup() {
   scenesBegin();
   scenesBoot();
 
+  WiFi.onEvent(onWifiEvent);  // once; wifiStart() can run again from the 'w' toggle
   wifiStart();
   webBegin();
 
@@ -425,6 +484,7 @@ void loop() {
     wifiWanted = !wifiWanted;
     wifiWanted ? wifiStart() : wifiStop();
   }
+  wifiRetry();
   if (millis() - lastPcaCheck >= 1000) {
     lastPcaCheck = millis();
     pcaCheck();
